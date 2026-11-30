@@ -301,16 +301,20 @@ class _DummyForwardBatchFields(msgspec.Struct, frozen=True):
                 "extend_logprob_start_lens_cpu": None,
             }
         return {
+            # Dummy-batch int constants are built on host and uploaded via .to():
+            # proton-cc has no s64 lowering (exit 245 "Unsupported type: S64")
+            # and every int iota (arange) is s64 internally, so device-side
+            # int constructions cannot be compiled on the simulator.
             "extend_num_tokens": bs * tokens_per_req,
-            "extend_seq_lens": torch.full(
-                (bs,), tokens_per_req, dtype=torch.int32, device=device
+            "extend_seq_lens": torch.full((bs,), tokens_per_req, dtype=torch.int32).to(
+                device
             ),
-            "extend_prefix_lens": torch.full(
-                (bs,), prefix, dtype=torch.int32, device=device
+            "extend_prefix_lens": torch.full((bs,), prefix, dtype=torch.int32).to(
+                device
             ),
             "extend_start_loc": torch.arange(
-                0, bs * tokens_per_req, tokens_per_req, dtype=torch.int32, device=device
-            ),
+                0, bs * tokens_per_req, tokens_per_req, dtype=torch.int32
+            ).to(device),
             "extend_seq_lens_cpu": [tokens_per_req] * bs,
             "extend_prefix_lens_cpu": [prefix] * bs,
             "extend_logprob_start_lens_cpu": [0] * bs,
@@ -329,19 +333,21 @@ class _DummyForwardBatchFields(msgspec.Struct, frozen=True):
         out_cache_loc_dtype: torch.dtype,
     ) -> _DummyForwardBatchFields:
         """Reserved-slot layout for DECODE / EXTEND / TARGET_VERIFY."""
-        input_ids = torch.zeros(num_tokens, dtype=torch.int64, device=device)
+        # Host-constructed and uploaded: device-side int64 zeros/ones/full
+        # lower to s64 HLO that proton-cc cannot compile (exit 245).
+        input_ids = torch.zeros(num_tokens, dtype=torch.int64)
         input_ids[:bs] = 1
-        seq_lens = torch.ones(bs, dtype=torch.int64, device=device)
+        seq_lens = torch.ones(bs, dtype=torch.int64)
         return cls(
-            input_ids=input_ids,
-            positions=torch.zeros(num_tokens, dtype=torch.int64, device=device),
+            input_ids=input_ids.to(device),
+            positions=torch.zeros(num_tokens, dtype=torch.int64).to(device),
             out_cache_loc=torch.full(
-                (num_tokens,), slot, dtype=out_cache_loc_dtype, device=device
-            ),
-            seq_lens=seq_lens,
-            orig_seq_lens=seq_lens,
-            seq_lens_cpu=torch.ones(bs, dtype=torch.int64),
-            req_pool_indices=torch.full((bs,), slot, dtype=torch.int64, device=device),
+                (num_tokens,), slot, dtype=out_cache_loc_dtype
+            ).to(device),
+            seq_lens=seq_lens.to(device),
+            orig_seq_lens=seq_lens.to(device),
+            seq_lens_cpu=seq_lens,
+            req_pool_indices=torch.full((bs,), slot, dtype=torch.int64).to(device),
             req_pool_indices_cpu=torch.full((bs,), slot, dtype=torch.int64),
             seq_lens_sum=bs,
             **cls._extend_metadata_fields(is_extend, bs, tokens_per_req, 0, device),
@@ -363,31 +369,33 @@ class _DummyForwardBatchFields(msgspec.Struct, frozen=True):
         context_len = num_context_pages * page_size  # 1 or more pages of context
         prefix_len = context_len - tokens_per_req
 
-        input_ids = torch.zeros(num_tokens, dtype=torch.int64, device=device)
+        input_ids = torch.zeros(num_tokens, dtype=torch.int64)
         input_ids[:bs] = 1
         # query positions per request: [prefix, prefix + tokens_per_req)
-        positions = prefix_len + torch.arange(tokens_per_req, device=device).repeat(
-            bs
-        ).to(torch.int64)
+        # Host-built aranges (int iota is s64 internally — unsupported).
+        positions = (
+            prefix_len + torch.arange(tokens_per_req).repeat(bs).to(torch.int64)
+        ).to(device)
         # distinct KV write locations: request r (1..bs) uses a disjoint page
         # span, with extend tokens at the tail of that span.
-        r = torch.arange(1, bs + 1, device=device)
+        r = torch.arange(1, bs + 1)
         base = (r * context_len + prefix_len).view(bs, 1)
         out_cache_loc = (
-            (base + torch.arange(tokens_per_req, device=device).view(1, -1))
+            (base + torch.arange(tokens_per_req).view(1, -1))
             .reshape(-1)
             .to(out_cache_loc_dtype)
-        )
+        ).to(device)
+        seq_lens = torch.full((bs,), context_len, dtype=torch.int64)
         return cls(
-            input_ids=input_ids,
+            input_ids=input_ids.to(device),
             positions=positions,
             out_cache_loc=out_cache_loc,
-            seq_lens=torch.full((bs,), context_len, dtype=torch.int64, device=device),
+            seq_lens=seq_lens.to(device),
             orig_seq_lens=torch.full(
-                (bs,), context_len, dtype=torch.int32, device=device
-            ),
+                (bs,), context_len, dtype=torch.int32
+            ).to(device),
             seq_lens_cpu=torch.full((bs,), context_len, dtype=torch.int64),
-            req_pool_indices=torch.arange(1, bs + 1, dtype=torch.int64, device=device),
+            req_pool_indices=torch.arange(1, bs + 1, dtype=torch.int64).to(device),
             req_pool_indices_cpu=torch.arange(1, bs + 1, dtype=torch.int64),
             seq_lens_sum=context_len * bs,
             # DRAFT_EXTEND_V2 always carries extend metadata (prefix = prefix_len).
@@ -408,28 +416,28 @@ class _DummyForwardBatchFields(msgspec.Struct, frozen=True):
         bs = len(request_lens)
         num_tokens = sum(request_lens)
         lens = torch.tensor(request_lens, dtype=torch.int64)
-        input_ids = torch.zeros(num_tokens, dtype=torch.int64, device=device)
+        input_ids = torch.zeros(num_tokens, dtype=torch.int64)
         input_ids[:bs] = 1
         positions = torch.cat(
             [torch.arange(length, dtype=torch.int64) for length in request_lens]
-        ).to(device)
+        )
         extend_start_loc = torch.zeros(bs, dtype=torch.int32)
         extend_start_loc[1:] = torch.cumsum(lens, dim=0)[:-1].to(torch.int32)
         return cls(
-            input_ids=input_ids,
-            positions=positions,
+            input_ids=input_ids.to(device),
+            positions=positions.to(device),
             out_cache_loc=torch.full(
-                (num_tokens,), slot, dtype=out_cache_loc_dtype, device=device
-            ),
+                (num_tokens,), slot, dtype=out_cache_loc_dtype
+            ).to(device),
             seq_lens=lens.to(device),
             orig_seq_lens=lens.to(device),
             seq_lens_cpu=lens.clone(),
-            req_pool_indices=torch.full((bs,), slot, dtype=torch.int64, device=device),
+            req_pool_indices=torch.full((bs,), slot, dtype=torch.int64).to(device),
             req_pool_indices_cpu=torch.full((bs,), slot, dtype=torch.int64),
             seq_lens_sum=num_tokens,
             extend_num_tokens=num_tokens,
             extend_seq_lens=lens.to(torch.int32).to(device),
-            extend_prefix_lens=torch.zeros(bs, dtype=torch.int32, device=device),
+            extend_prefix_lens=torch.zeros(bs, dtype=torch.int32).to(device),
             extend_start_loc=extend_start_loc.to(device),
             extend_seq_lens_cpu=list(request_lens),
             extend_prefix_lens_cpu=[0] * bs,
@@ -1290,21 +1298,21 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         device = forward_batch.input_ids.device
         seq_dtype = forward_batch.seq_lens.dtype
         forward_batch.batch_size = rows
-        forward_batch.seq_lens = torch.ones(rows, dtype=seq_dtype, device=device)
+        forward_batch.seq_lens = torch.ones(rows, dtype=seq_dtype).to(device)
         forward_batch.seq_lens_cpu = torch.ones(rows, dtype=seq_dtype)
         forward_batch.seq_lens_sum = rows
         forward_batch.input_ids = torch.zeros(
-            rows, dtype=forward_batch.input_ids.dtype, device=device
-        )
-        forward_batch.positions = torch.zeros(rows, dtype=torch.int64, device=device)
+            rows, dtype=forward_batch.input_ids.dtype
+        ).to(device)
+        forward_batch.positions = torch.zeros(rows, dtype=torch.int64).to(device)
         if isinstance(forward_batch.out_cache_loc, torch.Tensor):
             forward_batch.out_cache_loc = torch.zeros(
-                rows, dtype=forward_batch.out_cache_loc.dtype, device=device
-            )
+                rows, dtype=forward_batch.out_cache_loc.dtype
+            ).to(device)
         if isinstance(forward_batch.req_pool_indices, torch.Tensor):
             pool_dtype = forward_batch.req_pool_indices.dtype
-            forward_batch.req_pool_indices = torch.zeros(
-                rows, dtype=pool_dtype, device=device
+            forward_batch.req_pool_indices = torch.zeros(rows, dtype=pool_dtype).to(
+                device
             )
             forward_batch.req_pool_indices_cpu = torch.zeros(rows, dtype=pool_dtype)
 
@@ -1325,17 +1333,11 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         seq_dtype = forward_batch.seq_lens.dtype
         forward_batch.extend_num_tokens = num_tokens
         forward_batch.extend_seq_lens = torch.tensor(
-            [num_tokens], dtype=torch.int32, device=device
-        )
-        forward_batch.extend_prefix_lens = torch.zeros(
-            1, dtype=torch.int32, device=device
-        )
-        forward_batch.extend_start_loc = torch.zeros(
-            1, dtype=torch.int32, device=device
-        )
-        forward_batch.seq_lens = torch.tensor(
-            [num_tokens], dtype=seq_dtype, device=device
-        )
+            [num_tokens], dtype=torch.int32
+        ).to(device)
+        forward_batch.extend_prefix_lens = torch.zeros(1, dtype=torch.int32).to(device)
+        forward_batch.extend_start_loc = torch.zeros(1, dtype=torch.int32).to(device)
+        forward_batch.seq_lens = torch.tensor([num_tokens], dtype=seq_dtype).to(device)
         forward_batch.seq_lens_sum = int(num_tokens)
         if forward_batch.seq_lens_cpu is not None:
             forward_batch.seq_lens_cpu = torch.tensor([num_tokens], dtype=seq_dtype)
@@ -1344,24 +1346,19 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         forward_batch.extend_logprob_start_lens_cpu = [0]
         forward_batch.batch_size = 1
         forward_batch.input_ids = torch.zeros(
-            num_tokens, dtype=forward_batch.input_ids.dtype, device=device
-        )
-        forward_batch.positions = torch.arange(
-            num_tokens, dtype=torch.int64, device=device
-        )
+            num_tokens, dtype=forward_batch.input_ids.dtype
+        ).to(device)
+        forward_batch.positions = torch.arange(num_tokens, dtype=torch.int64).to(device)
         if isinstance(forward_batch.out_cache_loc, torch.Tensor):
             forward_batch.out_cache_loc = torch.zeros(
                 num_tokens,
                 # Scheduler idle batches carry empty int64 locations even when
                 # the live allocator and precompiled extend graph use int32.
                 dtype=self._dummy_out_cache_loc_dtype(forward_batch.forward_mode),
-                device=device,
-            )
+            ).to(device)
         if isinstance(forward_batch.req_pool_indices, torch.Tensor):
             pool_dtype = forward_batch.req_pool_indices.dtype
-            forward_batch.req_pool_indices = torch.zeros(
-                1, dtype=pool_dtype, device=device
-            )
+            forward_batch.req_pool_indices = torch.zeros(1, dtype=pool_dtype).to(device)
             if isinstance(forward_batch.req_pool_indices_cpu, torch.Tensor):
                 forward_batch.req_pool_indices_cpu = torch.zeros(1, dtype=pool_dtype)
         return True

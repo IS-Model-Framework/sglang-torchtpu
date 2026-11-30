@@ -12,8 +12,14 @@ class HostPaddingFutureMap(FutureMap):
         self.bucketer = req_to_token_pool._tpu_relay_bucketer
         # Distinct scratch destinations avoid duplicate-index scatter writes.
         # No scratch slot aliases a request, including the reserved request row 0.
+        # TPU: token ids ride the device as int32 — proton-cc rejects the
+        # s32->s64 convert that an int64 buffer forces on every int32 stash
+        # (values.to(buf.dtype) below) with "Unsupported convert".
+        _tok_dtype = (
+            torch.int32 if overlap_utils._is_tpu else torch.int64
+        )
         host_tokens = torch.zeros(
-            self.req_pool_size + self.bucketer.max_val, dtype=torch.int64
+            self.req_pool_size + self.bucketer.max_val, dtype=_tok_dtype
         )
         if overlap_utils._DEBUG_ASSERT:
             host_tokens[: self.req_pool_size] = -1
@@ -24,8 +30,11 @@ class HostPaddingFutureMap(FutureMap):
             raise ValueError("Bucketed relay requires host-owned request indices")
         if width < len(indices):
             raise ValueError("Relay values cannot have fewer rows than requests")
+        # int32 gather/index_copy indices under TPU (device s64 unsupported).
         padded = torch.arange(
-            self.req_pool_size, self.req_pool_size + width, dtype=torch.int64
+            self.req_pool_size,
+            self.req_pool_size + width,
+            dtype=torch.int32 if overlap_utils._is_tpu else torch.int64,
         )
         padded[: len(indices)].copy_(indices)
         return padded.to(self.device, non_blocking=True)

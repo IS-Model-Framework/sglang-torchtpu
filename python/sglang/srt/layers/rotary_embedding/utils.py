@@ -56,6 +56,32 @@ def apply_rotary_emb(
     """
     cos = cos.unsqueeze(-2).to(x.dtype)
     sin = sin.unsqueeze(-2).to(x.dtype)
+    if _is_tpu:
+        # Proton simulator is broken on the bf16 form of this op:
+        #  - the slice+bitcast+broadcast bf16 mul lowers to a proton-cc
+        #    crash (exit 245, metadata mul/as_strided), and
+        #  - bf16 mul+-mul elementwise chains compile but return
+        #    silently wrong values (max_abs_diff ~10 on unit-scale inputs).
+        # fp32 math with bf16 in/out is bit-exact vs the CPU reference and
+        # compiles clean -- verified with the M1/M2 cases of
+        # work/probe_rope_mul_245.py, including the serve input shape where
+        # x arrives as a [n_tok*heads, 128] flat view first.
+        orig_dtype = x.dtype
+        xf = x.float()
+        cf, sf = cos.float(), sin.float()
+        if is_neox_style:
+            x1, x2 = torch.chunk(xf, 2, dim=-1)
+        else:
+            x1 = xf[..., ::2]
+            x2 = xf[..., 1::2]
+        o1 = x1 * cf - x2 * sf
+        o2 = x2 * cf + x1 * sf
+        if is_neox_style:
+            return torch.cat((o1, o2), dim=-1).to(orig_dtype)
+        else:
+            return (
+                torch.stack((o1, o2), dim=-1).flatten(-2).to(orig_dtype)
+            )
     if is_neox_style:
         x1, x2 = torch.chunk(x, 2, dim=-1)
     else:

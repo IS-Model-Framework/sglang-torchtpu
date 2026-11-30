@@ -987,7 +987,10 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 pages_per_seq * page_size,
             )
 
-        req_pool_indices = forward_batch.req_pool_indices.to(torch.int64)
+        # Proton TPU: s32->s64 device convert is rejected by proton-cc
+        # lowering (vectorize_emitter.cc:6212). Keep device-side indices
+        # int32; int32 gather indices are verified to lower fine.
+        req_pool_indices = forward_batch.req_pool_indices.to(torch.int32)
 
         cu_q_lens = torch.zeros(bs + 1, dtype=torch.int32, device=device)
         cu_q_lens[1:] = torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32)
@@ -1129,19 +1132,29 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         kv_len_bump = 0
         query_width = None
         query_lens = None
+        seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+        # Prefer the CPU mirror of seq_lens: proton-cc cannot lower a
+        # device-side int64->int32 convert (exit 255 "Unsupported convert:
+        # s64 to s32"), so compute kv_lens on the host and upload int32.
+        host_seq_lens = (
+            seq_lens_cpu
+            if isinstance(seq_lens_cpu, torch.Tensor)
+            and seq_lens_cpu.shape[0] == bs
+            else forward_batch.seq_lens.detach().to("cpu")
+        )
         if forward_batch.forward_mode.is_target_verify():
             assert forward_batch.spec_info is not None
             verify_width = forward_batch.spec_info.num_tokens_per_req
             kv_len_bump = verify_width
-            kv_lens = (forward_batch.seq_lens + verify_width).to(torch.int32)
+            kv_lens = (host_seq_lens + verify_width).to(torch.int32).to(device)
             query_width = verify_width
         elif self._is_extend_including_draft(forward_batch.forward_mode):
             # EXTEND and DRAFT_EXTEND use current lengths.
             assert forward_batch.extend_seq_lens is not None
-            kv_lens = forward_batch.seq_lens.to(torch.int32)
+            kv_lens = host_seq_lens.to(torch.int32).to(device)
             query_lens = self._extend_query_lens(forward_batch, bs)
         else:
-            kv_lens = forward_batch.seq_lens.to(torch.int32)
+            kv_lens = host_seq_lens.to(torch.int32).to(device)
             if (
                 forward_batch.forward_mode.is_decode()
                 and forward_batch.spec_info is not None
@@ -1153,7 +1166,6 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 kv_lens = kv_lens + kv_len_bump
             query_width = 1
 
-        seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
         if seq_lens_cpu is not None and bs > 0:
             if isinstance(seq_lens_cpu, list):
                 slice_cpu = seq_lens_cpu[:bs]

@@ -360,6 +360,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_hip,
     is_mps,
+    is_tpu,
     kill_itself_when_parent_died,
     rank_consensus_checker,
     require_mlp_sync,
@@ -395,6 +396,8 @@ else:
 
 
 logger = logging.getLogger(__name__)
+
+_is_tpu = is_tpu()
 
 
 def _prewarm_hccl_group(device, group, device_module):
@@ -3941,8 +3944,12 @@ class Scheduler(
         batch.orig_seq_lens = torch.tensor(seq_lens, dtype=torch.int32, device=device)
         batch.seq_lens_sum = sum(seq_lens)
         # Stash last token into relay; resolve_forward_inputs will gather.
+        # TPU: keep int32 (proton-cc has no device s64; output_tokens_buf is
+        # int32 there, and _store's dtype cast must stay a no-op).
         last_tokens = torch.tensor(
-            [r.output_ids[-1] for r in reqs], dtype=torch.int64, device=device
+            [r.output_ids[-1] for r in reqs],
+            dtype=torch.int32 if _is_tpu else torch.int64,
+            device=device,
         )
         self.future_map.stash(
             batch.req_pool_indices, RelayPayload(bonus_tokens=last_tokens)

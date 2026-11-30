@@ -1,4 +1,5 @@
 import inspect
+import os
 import threading
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -25,7 +26,14 @@ def get_torch_tpu_device_kind() -> str:
     """Return physical TPU hardware metadata."""
     from torch_tpu._internal.utils.hardware import get_tpu_device_name
 
-    return get_tpu_device_name()
+    device_kind = get_tpu_device_name()
+    if device_kind == "TPU" and os.environ.get("PRT_BACKEND_KIND", "") == "sim":
+        # The simulator reports no chip model (bare "TPU"), but the Pallas
+        # stack expects a concrete kind everywhere (version parsing, the
+        # device-kind map below, Mosaic chip metadata). Present the target
+        # hardware so sim compiles the same kernels as the real TPU7x.
+        device_kind = "TPU7x"
+    return device_kind
 
 
 def get_pallas_tpu_device_kind() -> str:
@@ -37,15 +45,14 @@ def get_pallas_tpu_device_kind() -> str:
 @contextmanager
 def tpu_info_for_cpu_export():
     """Ensure Pallas kernels receive physical TPU7x hardware metadata during export."""
-    from jax._src import tpu_info as core_tpu_info
     from jax._src.pallas.mosaic import tpu_info
     from jax.experimental.pallas import tpu as pltpu
 
-    # Since JAX 0.11, jax._src.pallas.mosaic.tpu_info only re-exports
-    # jax._src.tpu_info. Mosaic lowering reads the re-export, while tiling
-    # inference and lax lowerings read the core module, so patch both.
+    # In this jax (0.11.0) jax._src.pallas.mosaic.tpu_info is the single
+    # implementation of the TPU metadata API (jax._src.tpu_info does not
+    # exist), so patch it and the public pallas re-export below.
     patched = ("get_tpu_info", "get_device_kind", "is_tpu_device")
-    modules = (tpu_info, core_tpu_info)
+    modules = (tpu_info,)
     with _TPU_INFO_PATCH_LOCK:
         original_public = pltpu.get_tpu_info
         originals = [

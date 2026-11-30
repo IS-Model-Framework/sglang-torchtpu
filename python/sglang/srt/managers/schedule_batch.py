@@ -148,8 +148,22 @@ from sglang.srt.observability.req_time_stats import (
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.utils import flatten_nested_list
+from sglang.srt.utils import flatten_nested_list, is_tpu
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
+
+# Token ids ride the device as int32 under TPU: proton-cc has no device s64
+# ("Unsupported type: S64", exit 245/255 applies to token-id kernels too).
+def _tok_ids_are_int64() -> bool:
+    return not is_tpu()
+
+
+# Sequence lengths ride the device as int32 under TPU for the same reason:
+# an int64 host tensor H2D'd to device lowers an s32->s64 to_copy that
+# proton-cc rejects (exit 245). Values are bounded by context length, so
+# int32 is lossless. The CPU mirror (seq_lens_cpu) stays int64 so host-side
+# consumers keep torch's default index arithmetic.
+def _seq_lens_dt() -> torch.dtype:
+    return torch.int64 if not is_tpu() else torch.int32
 
 if TYPE_CHECKING:
     from typing import Any, Dict
@@ -2758,9 +2772,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         # Reassign: ED stripping rebuilds prefill_input_ids_cpu (CPU pinned);
         # resolve_forward_inputs will H2D this on forward stream. self.input_ids
-        # stays None.
-        self.prefill_input_ids_cpu = flatten_arrays_to_pinned_cpu(input_ids, _pin)
-        self.seq_lens = torch.tensor(seq_lens, dtype=torch.int64, pin_memory=_pin).to(
+        # stays None. TPU: token ids ride the device as int32 (proton-cc has no
+        # device s64); flat [n] keeps the H2D a plain memcpy.
+        self.prefill_input_ids_cpu = flatten_arrays_to_pinned_cpu(input_ids, _pin).to(
+            torch.int64 if _tok_ids_are_int64() else torch.int32
+        )
+        self.seq_lens = torch.tensor(seq_lens, dtype=_seq_lens_dt(), pin_memory=_pin).to(
             self.device, non_blocking=True
         )
         self.seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
@@ -2870,9 +2887,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         _pin = is_pin_memory_available(self.device)
         # Stay on pinned CPU; H2D is deferred to forward stream via
-        # resolve_forward_inputs.
-        pinned_input_ids = flatten_arrays_to_pinned_cpu(input_ids, _pin)
-        seq_lens_tensor = torch.tensor(seq_lens, dtype=torch.int64, pin_memory=_pin).to(
+        # resolve_forward_inputs. TPU: int32 token ids (see _tok_ids_are_int64).
+        pinned_input_ids = flatten_arrays_to_pinned_cpu(input_ids, _pin).to(
+            torch.int64 if _tok_ids_are_int64() else torch.int32
+        )
+        seq_lens_tensor = torch.tensor(seq_lens, dtype=_seq_lens_dt(), pin_memory=_pin).to(
             self.metadata_device(), non_blocking=True
         )
         seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)

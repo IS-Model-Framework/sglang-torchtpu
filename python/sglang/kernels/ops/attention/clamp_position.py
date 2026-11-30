@@ -60,7 +60,13 @@ class ClampPositionOp(BaseFusedOp):
     }
 
     def forward_native(self, seq_lens: torch.Tensor) -> torch.Tensor:
-        return torch.clamp(seq_lens - 1, min=0).to(torch.int64)
+        out = torch.clamp(seq_lens - 1, min=0)
+        if out.device.type == "tpu":
+            # Proton TPU: device-side s32->s64 convert is rejected by
+            # proton-cc lowering (vectorize_emitter.cc:6212). int32
+            # positions index fine downstream (gather/index_select).
+            return out
+        return out.to(torch.int64)
 
     def forward_jit(self, seq_lens: torch.Tensor) -> torch.Tensor:
         return clamp_position_cuda(seq_lens).to(torch.int64)

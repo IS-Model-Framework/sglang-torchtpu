@@ -499,8 +499,14 @@ def alloc_for_extend(
     req_pool_indices = alloc_req_slots(
         batch.req_to_token_pool, batch.reqs, batch.tree_cache
     )
+    # TPU: req-slot indices ride the device as int32 — proton-cc has no
+    # device s64, and the overlap publish (_store) casts these indices to
+    # int32 every step anyway (run8 seq 194: int64-born indices force that
+    # s64->s32 device convert, rejected with "Unsupported convert"). Slot
+    # ids are bounded by the req pool size, far below 2^31.
+    _req_index_dtype = torch.int32 if _is_tpu else torch.int64
     req_pool_indices_cpu = torch.tensor(
-        req_pool_indices, dtype=torch.int64, pin_memory=pin_memory
+        req_pool_indices, dtype=_req_index_dtype, pin_memory=pin_memory
     )
     req_pool_indices_device = req_pool_indices_cpu.to(
         batch.metadata_device(), non_blocking=True

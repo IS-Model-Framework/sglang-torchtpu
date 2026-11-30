@@ -143,6 +143,12 @@ class RotaryEmbedding(BaseFusedOp):
             self.use_fallback_kernel = False
 
         self.cos_sin_cache: torch.Tensor
+        if _is_tpu and cache.device.type == "cpu":
+            # Keep the buffer on the TPU like CUDA does: dynamo rejects a
+            # device-side index_select(cache_cpu, positions_tpu) at trace time
+            # ("found two different devices cpu, tpu"), and the pure bf16
+            # upload itself compiles fine on proton-cc.
+            cache = cache.to("tpu")
         self.register_buffer("cos_sin_cache", cache, persistent=False)
 
         self._apply_rotary_emb_wrapped = apply_rotary_emb
@@ -196,15 +202,23 @@ class RotaryEmbedding(BaseFusedOp):
     def _compute_cos_sin_cache(self) -> torch.Tensor:
         """Compute the cos and sin cache."""
         inv_freq = self._compute_inv_freq(self.base)
+        # TPU workaround (see comment at the cat below): compute everything on
+        # CPU so no device-side einsum/cos/sin/concat HLO gets compiled here.
+        inv_freq = inv_freq.cpu() if inv_freq.is_cuda or inv_freq.device.type == "tpu" else inv_freq
         t = torch.arange(
             self.position_start,
             self.position_start + self.max_position_embeddings,
             dtype=torch.float,
+            device="cpu",
         )
 
         freqs = torch.einsum("i,j -> ij", t, inv_freq)
         cos = freqs.cos()
         sin = freqs.sin()
+        # TPU workaround: proton-cc heap-corrupts (exit 250) when lowering a
+        # device-side concatenate whose minor (concat) dim is not a multiple of
+        # the 128-elem tile. Keep cos/sin on CPU, concat here, and let the
+        # buffer's .to(device) transfer the finished cache instead.
         cache = torch.cat((cos, sin), dim=-1)
         return cache
 
@@ -220,13 +234,18 @@ class RotaryEmbedding(BaseFusedOp):
         device = self.cos_sin_cache.device
         dtype = self.cos_sin_cache.dtype
 
-        # Compute inv_freq on same device
-        inv_freq = self._compute_inv_freq(self.base).to(device=device)
+        # TPU workaround: same proton-cc concat crash as in
+        # _compute_cos_sin_cache. Compute the new rows on CPU and only move
+        # the assembled result to the device. The dim-0 cat of the old and
+        # new halves happens on CPU too (moving the old cache off-device is
+        # fine: it's a rare, init/resize-time path).
+        old_cache = self.cos_sin_cache.cpu()
+        inv_freq = self._compute_inv_freq(self.base).cpu()
 
         # Incremental computation for new positions only
         start = self.position_start + cur_len
         end = self.position_start + new_len
-        t_new = torch.arange(start, end, dtype=inv_freq.dtype, device=device)
+        t_new = torch.arange(start, end, dtype=inv_freq.dtype)
         if t_new.numel() == 0:
             return
 
@@ -236,7 +255,7 @@ class RotaryEmbedding(BaseFusedOp):
         new_rows = torch.cat((cos_new, sin_new), dim=-1).to(dtype=dtype)
 
         # Update cache with new rows
-        self.cos_sin_cache = torch.cat((self.cos_sin_cache, new_rows), dim=0).to(
+        self.cos_sin_cache = torch.cat((old_cache, new_rows), dim=0).to(
             device=device, dtype=dtype
         )
 

@@ -377,6 +377,7 @@ def _register_aten_fallbacks() -> None:
 
 
 _set_device_patched = False
+_blocking_h2d_patched = False
 
 
 def _patch_set_device_tolerate_mismatch() -> None:
@@ -1036,6 +1037,418 @@ def _patch_scheduler_reject_unservable_requests() -> None:
     Scheduler._add_request_to_queue = _add_request_to_queue
 
 
+def _patch_int64_convert_tracer() -> None:
+    """One-shot diagnostic: print the Python caller of any device-side
+    int32->int64 / floating-downcast aten to_copy (torch `.to`/`.long`).
+
+    Exit-255 "Unsupported convert" kernels are named tt_jit_to_copy and
+    carry op_name="to_copy/to_copy"; the traceback scapegoat is unreliable.
+    SGLANG_TPU_TRACE_INT64=1 prints a stack for every device to_copy whose
+    dtype changes, so the first matching enqueue wins the attribution.
+    """
+    import traceback
+
+    import torch
+
+    if not os.environ.get("SGLANG_TPU_TRACE_INT64", ""):
+        return
+
+    logger.warning(
+        "SGLANG_TPU_TRACE_INT64=1: tracing device-side dtype-changing to_copy"
+    )
+    # Chain onto the CURRENT Tensor.to (the H2D non_blocking rewriter when
+    # PRT_BACKEND_KIND=sim), not the raw original — bypassing the rewriter
+    # breaks pinned CPU->TPU uploads on the simulator.
+    chained_to = torch.Tensor.to
+    reported = set()
+
+    def traced_to(self, *args, **kwargs):
+        try:
+            device = args[0] if args else kwargs.get("device")
+            dtype = kwargs.get("dtype")
+            if dtype is None:
+                for a in args:
+                    if isinstance(a, torch.dtype):
+                        dtype = a
+                        break
+                    if isinstance(a, torch.Tensor):
+                        # .to(<tensor>) blind spot: the tensor arg is NOT a
+                        # device -- aten takes its dtype and lowers to a
+                        # bare convert kernel (tt_jit_to_copy).
+                        dtype = a.dtype
+                        break
+            if (
+                self.device.type == "tpu"
+                and dtype is not None
+                and dtype != self.dtype
+            ):
+                stack = traceback.format_stack()
+                key = hash("".join(stack[-12:]))
+                if key not in reported:
+                    reported.add(key)
+                    logger.warning(
+                        "TRACED to_copy: %s[%s] -> %s on tpu",
+                        tuple(self.shape),
+                        self.dtype,
+                        dtype,
+                    )
+                    logger.warning("".join(stack[-14:]))
+        except Exception:
+            pass
+        return chained_to(self, *args, **kwargs)
+
+    torch.Tensor.to = traced_to
+    torch.Tensor.long = lambda self, *a, **k: traced_to(
+        self, *a, dtype=torch.int64, **k
+    )
+    torch.Tensor.int = lambda self, *a, **k: traced_to(
+        self, *a, dtype=torch.int32, **k
+    )
+
+    def _report(marker, *desc):
+        stack = traceback.format_stack()
+        key = (marker, hash("".join(stack[-12:])))
+        if key in reported:
+            return
+        reported.add(key)
+        logger.warning("TRACED %s %s", marker, " ".join(str(d) for d in desc))
+        logger.warning("".join(stack[-14:]))
+
+    # Implicit converts: copy_/index_* with mismatched dtypes or int64 device
+    # buffers. These lower to exactly one fused to_copy without any Python .to.
+    orig_copy_ = torch.Tensor.copy_
+
+    def traced_copy_(self, src, non_blocking=False):
+        try:
+            if (
+                isinstance(src, torch.Tensor)
+                and self.device.type == "tpu"
+                and src.dtype != self.dtype
+            ):
+                _report(
+                    "copy_ mismatch",
+                    tuple(self.shape),
+                    self.dtype,
+                    "<-",
+                    tuple(src.shape),
+                    src.dtype,
+                )
+        except Exception:
+            pass
+        return orig_copy_(self, src, non_blocking=non_blocking)
+
+    torch.Tensor.copy_ = traced_copy_
+
+    orig_index_copy_ = torch.Tensor.index_copy_
+
+    def traced_index_copy_(self, dim, index, source):
+        try:
+            if self.device.type == "tpu" and (
+                self.dtype == torch.int64 or source.dtype != self.dtype
+            ):
+                _report(
+                    "index_copy_",
+                    tuple(self.shape),
+                    self.dtype,
+                    "idx",
+                    index.dtype,
+                    "src",
+                    source.dtype,
+                )
+        except Exception:
+            pass
+        return orig_index_copy_(self, dim, index, source)
+
+    torch.Tensor.index_copy_ = traced_index_copy_
+
+    orig_index_put_ = torch.Tensor.index_put_
+
+    def traced_index_put_(self, indices, values, accumulate=False):
+        try:
+            if self.device.type == "tpu" and (
+                self.dtype == torch.int64
+                or (
+                    isinstance(values, torch.Tensor)
+                    and values.dtype != self.dtype
+                )
+            ):
+                _report(
+                    "index_put_",
+                    tuple(self.shape),
+                    self.dtype,
+                    "vals",
+                    values.dtype if isinstance(values, torch.Tensor) else "?",
+                )
+        except Exception:
+            pass
+        return orig_index_put_(self, indices, values, accumulate=accumulate)
+
+    torch.Tensor.index_put_ = traced_index_put_
+
+    orig_index_fill_ = torch.Tensor.index_fill_
+
+    def traced_index_fill_(self, dim, index, value):
+        try:
+            if self.device.type == "tpu" and self.dtype == torch.int64:
+                _report("index_fill_", tuple(self.shape), self.dtype)
+        except Exception:
+            pass
+        return orig_index_fill_(self, dim, index, value)
+
+    torch.Tensor.index_fill_ = traced_index_fill_
+
+    # Type promotion: torch.where/cat promote a mixed int32/int64 pair to int64
+    # and emit the convert on the int32 side — the [1]-shaped s32->s64 kernel.
+    orig_where = torch.where
+
+    def traced_where(*args, **kwargs):
+        try:
+            tensors = [
+                a for a in args if isinstance(a, torch.Tensor)
+            ] + [v for v in kwargs.values() if isinstance(v, torch.Tensor)]
+            int_tensors = [t for t in tensors if t.dtype in (torch.int32, torch.int64)]
+            if (
+                len(int_tensors) >= 2
+                and len({t.dtype for t in int_tensors}) > 1
+            ):
+                _report(
+                    "where promotion",
+                    *[
+                        (tuple(t.shape), t.dtype, t.device.type)
+                        for t in int_tensors
+                    ],
+                )
+        except Exception:
+            pass
+        return orig_where(*args, **kwargs)
+
+    torch.where = traced_where
+
+    orig_cat = torch.cat
+
+    def traced_cat(tensors, *args, **kwargs):
+        try:
+            int_tensors = [
+                t
+                for t in tensors
+                if isinstance(t, torch.Tensor)
+                and t.dtype in (torch.int32, torch.int64)
+            ]
+            if int_tensors and len({t.dtype for t in int_tensors}) > 1:
+                _report(
+                    "cat promotion",
+                    *[
+                        (tuple(t.shape), t.dtype, t.device.type)
+                        for t in int_tensors
+                    ],
+                )
+        except Exception:
+            pass
+        return orig_cat(tensors, *args, **kwargs)
+
+    torch.cat = traced_cat
+
+
+def _patch_rewrite_getitem_adv_idx() -> None:
+    """Route device advanced-indexing reads x[t] off the fatal s32->s64 cast.
+
+    Byte-level attribution (work/probe_killer_op.py, run6 dump diff): the aten
+    lowering of an advanced-indexing READ x[t] with a device int32 tensor t
+    emits, as its first step, a standalone convert kernel casting the index to
+    i64 -- for a [1] int32 index this is byte-identical to the run6 crash
+    kernel (247B tt_jit_to_copy to_copy/to_copy), which proton-cc rejects with
+    exit 255 "Unsupported convert: s32 to s64". There is no Python-level .to()
+    at the call site, so no tracer can catch it; and the asynchronous compile
+    failure surfaces much later, at an unrelated op (run6: sampler.py:114
+    cols upload), which is why the traceback pointed at the wrong place.
+
+    Probe-verified safe equivalent (no to_copy in its HLO, compiles clean):
+        x[t]  ->  x.index_select(0, t)      (t a 1-D int32 device tensor)
+    index_select is exactly aten's advanced-indexing semantics for a bare
+    1-D index: output is t's elements along dim 0. Untouched, because the
+    probe shows they never emit the standalone cast: column reads x[:, t],
+    writes x[t] = v (scatter), bool masks, cpu tensors, int64 indices
+    (x[t64] never crashed in any serve run), and multi-index x[t, j]
+    (aten zip-broadcast semantics differ from an index_select chain; the
+    crash form -- and all serve reads -- are the bare 1-D form).
+    Off by default (SGLANG_TPU_REWRITE_GETITEM_ADV_IDX).
+    """
+    if not envs.SGLANG_TPU_REWRITE_GETITEM_ADV_IDX.get():
+        return
+
+    import torch
+
+    if getattr(torch, "_sglang_tpu_getitem_rewritten", False):
+        return
+
+    logger.warning(
+        "SGLANG_TPU_REWRITE_GETITEM_ADV_IDX=1: rewriting tpu advanced-index "
+        "reads x[t] into index_select (proton-cc exit-255 s32->s64 workaround)"
+    )
+
+    _orig_getitem = torch.Tensor.__getitem__
+
+    def rewritten_getitem(self, key):
+        # A bare x[t] passes the index unwrapped -- the tuple form only
+        # appears for multi-index subscriptions like x[t, j].
+        if isinstance(key, tuple):
+            if len(key) != 1:
+                return _orig_getitem(self, key)
+            key = key[0]
+        try:
+            if (
+                self.device.type == "tpu"
+                and isinstance(key, torch.Tensor)
+                and key.device.type == "tpu"
+                and key.dtype == torch.int32
+                and key.ndim == 1
+                and self.ndim > 0
+            ):
+                out = self.index_select(0, key)
+                try:
+                    torch._sglang_tpu_getitem_rewrites = (
+                        getattr(torch, "_sglang_tpu_getitem_rewrites", 0) + 1
+                    )
+                except Exception:
+                    pass
+                return out
+        except Exception:
+            # index_select failed for this shape: fall back to aten semantics
+            # even though it carries the killer cast.
+            pass
+        return _orig_getitem(self, key)
+
+    torch.Tensor.__getitem__ = rewritten_getitem
+    torch._sglang_tpu_getitem_rewritten = True
+
+
+def _patch_rewrite_lastdim_cat() -> None:
+    """Route the exit-250 cat shape onto its verified-equivalent stack form.
+
+    proton-cc deterministically aborts (exit 250, glibc malloc-corruption skin)
+    on cat of exactly two floating-dtype tensors with equal shapes along the
+    last dim at rank >= 3 -- the rope/attention concatenation shape, 95 kills
+    in eager serving. Probe-verified for bf16 AND fp32 (the fp32 form aborts
+    identically when allowed through). The rewrite
+
+        cat([a, b], dim=-1)  ==  stack([a, b], dim=nd-1).flatten(nd-1, nd)
+
+    is bit-identical for any dtype (the pair axis lands before the last dim,
+    so flatten yields [a | b] blocks, not an interleave) and compiles clean,
+    while the other two candidates are NOT safe: stack at dim=nd interleaves
+    silently, and prealloc + slice assignment lowers to the also-buggy
+    index_put (exit 245). Guarded to the exact trigger shape; everything else
+    passes through untouched. Off by default (SGLANG_TPU_REWRITE_LASTDIM_CAT).
+    """
+    if not envs.SGLANG_TPU_REWRITE_LASTDIM_CAT.get():
+        return
+
+    import torch
+
+    if getattr(torch, "_sglang_tpu_cat_rewritten", False):
+        return
+
+    logger.warning(
+        "SGLANG_TPU_REWRITE_LASTDIM_CAT=1: rewriting last-dim 2-tensor cat "
+        "into stack + flatten (proton-cc exit-250 workaround)"
+    )
+
+    # Chain onto whatever cat is installed now -- with the apply_tpu_patches()
+    # call order rewrite -> int64 tracer, the tracer stays outermost and
+    # keeps its caller attribution (traced_cat -> rewritten_cat -> torch.cat).
+    chained_cat = torch.cat
+
+    def rewritten_cat(tensors, dim=None, *args, **kwargs):
+        # torch.cat accepts axis= as a legacy alias of dim= -- normalize it
+        # before anything else, otherwise the chained call receives dim=
+        # twice and dies with a duplicate-keyword TypeError (killed the first
+        # patched serve run at compute_position's axis=0 cat).
+        if dim is None and "axis" in kwargs and not args:
+            dim = kwargs.pop("axis")
+        # torch.cat's default is dim=0 -- a missing dim must NEVER be read
+        # as "last dim", or no-dim calls get silently repointed to the wrong
+        # axis (cat([a,b]) is dim-0 stacking, not a last-dim join).
+        if dim is None:
+            dim = 0
+        # Rewrite only the plain call form; out= and friends fall through
+        # untouched (stack's out= semantics differ from cat's).
+        if not args and not kwargs:
+            try:
+                ts = list(tensors)
+                if (
+                    len(ts) == 2
+                    and all(isinstance(t, torch.Tensor) for t in ts)
+                    and (dim == -1 or dim == ts[0].ndim - 1)
+                    and ts[0].ndim >= 3
+                    and ts[0].shape == ts[1].shape
+                    and ts[0].dtype == ts[1].dtype
+                    and ts[0].device.type == "tpu"
+                    and ts[1].device.type == "tpu"
+                ):
+                    k = ts[0].ndim - 1
+                    out = torch.stack(ts, dim=k).flatten(k, k + 1)
+                    try:
+                        torch._sglang_tpu_cat_rewrites = (
+                            getattr(torch, "_sglang_tpu_cat_rewrites", 0) + 1
+                        )
+                    except Exception:
+                        pass
+                    return out
+            except Exception:
+                pass
+        return chained_cat(tensors, dim=dim, *args, **kwargs)
+
+    torch.cat = rewritten_cat
+    torch._sglang_tpu_cat_rewritten = True
+
+
+def _patch_blocking_h2d_on_sim() -> None:
+    """Downgrade non_blocking copies involving the TPU on the simulator.
+
+    The Proton PJRT plugin does not implement the pinned host allocator
+    under PRT_BACKEND_KIND=sim (pin_memory and .to(non_blocking=True) both
+    raise "host memory allocator is not implemented for this client").
+    Roughly a hundred serving/warmup call sites pass non_blocking=True for
+    performance on real hardware; on sim, rewrite the flag to blocking so
+    every such copy falls back to the working blocking path. This covers
+    both directions: CPU->TPU uploads and result TPU->CPU downloads
+    (async_d2h copies next_token_ids back with non_blocking=True).
+    """
+    global _blocking_h2d_patched
+    if _blocking_h2d_patched:
+        return
+    if os.environ.get("PRT_BACKEND_KIND", "") != "sim":
+        return
+    _blocking_h2d_patched = True
+
+    import torch
+
+    logger.warning(
+        "PRT_BACKEND_KIND=sim: rewriting non_blocking copies involving "
+        "the TPU to blocking (PJRT host allocator is unavailable on the "
+        "simulator)."
+    )
+
+    def _to_dst_type(device):
+        if isinstance(device, torch.device):
+            return device.type
+        if isinstance(device, str):
+            return device.split(":", 1)[0]
+        return None
+
+    def to(self, *args, **kwargs):
+        if kwargs.get("non_blocking"):
+            device = args[0] if args else kwargs.get("device")
+            dst = _to_dst_type(device)
+            if dst is not None and "tpu" in (dst, self.device.type):
+                kwargs["non_blocking"] = False
+        return self._sglang_tpu_orig_to(*args, **kwargs)
+
+    if not hasattr(torch.Tensor, "_sglang_tpu_orig_to"):
+        torch.Tensor._sglang_tpu_orig_to = torch.Tensor.to
+        torch.Tensor.to = to
+
+
 def apply_tpu_patches() -> None:
     """Install process-local TorchTPU runtime patches.
 
@@ -1047,6 +1460,10 @@ def apply_tpu_patches() -> None:
     _register_tpu_sampler_backend()
     _unwrap_dynamic_compile_fns()
     _patch_set_device_tolerate_mismatch()
+    _patch_blocking_h2d_on_sim()
+    _patch_rewrite_lastdim_cat()
+    _patch_rewrite_getitem_adv_idx()
+    _patch_int64_convert_tracer()
     _patch_compute_position_torch()
     _patch_torch_native_attn_backend()
     _patch_support_triton_for_tpu()

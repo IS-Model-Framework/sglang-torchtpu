@@ -531,7 +531,12 @@ class VocabParallelEmbedding(torch.nn.Module):
         )
         if self.tp_size == 1:
             with symm_alloc:
-                output_parallel = self.quant_method.embedding(self, input_.long())
+                # TPU: ids arrive int32; the s32->s64 device convert is a
+                # proton-cc "Unsupported convert" — skip the upcast there.
+                output_parallel = self.quant_method.embedding(
+                    self,
+                    input_ if _is_tpu else input_.long(),
+                )
             if self.output_dtype is not None:
                 output_parallel = output_parallel.to(self.output_dtype)
             return output_parallel
@@ -552,7 +557,10 @@ class VocabParallelEmbedding(torch.nn.Module):
         # Map out-of-shard ids to index 0, gather, then zero those rows.
         masked_input, input_mask = self._get_masked_input_and_mask(input_)
         with symm_alloc:
-            output_parallel = self.quant_method.embedding(self, masked_input.long())
+            output_parallel = self.quant_method.embedding(
+                self,
+                masked_input if _is_tpu else masked_input.long(),
+            )
         if self.output_dtype is not None:
             output_parallel = output_parallel.to(self.output_dtype)
         output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)

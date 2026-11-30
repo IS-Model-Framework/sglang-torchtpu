@@ -113,12 +113,16 @@ def resolve_forward_inputs(batch: ScheduleBatch, future_map: FutureMap) -> None:
         if batch.mix_running_indices is not None:
             if batch.enable_overlap and not batch.spec_algorithm.is_none():
                 future_map.resolve_mixed_spec_tails(batch)
-            decode_gpu = future_map.output_tokens_buf[batch.mix_running_indices]
+            # TPU: gather indices ride the device as int32 (s64 unsupported).
+            mix_idx = batch.mix_running_indices
+            if _is_tpu and mix_idx.dtype != torch.int32:
+                mix_idx = mix_idx.to(torch.int32)
+            decode_gpu = future_map.output_tokens_buf[mix_idx]
             if _DEBUG_ASSERT:
                 _assert_nonneg_and_invalidate(
                     decode_gpu,
                     future_map.output_tokens_buf,
-                    batch.mix_running_indices,
+                    mix_idx,
                 )
             batch.input_ids = torch.cat([prefill_gpu, decode_gpu])
         else:
@@ -127,9 +131,12 @@ def resolve_forward_inputs(batch: ScheduleBatch, future_map: FutureMap) -> None:
         batch.mix_running_indices = None
     elif batch.input_ids is None and future_map.spec_algo.is_none():
         # Relay needs device indices even when scheduler metadata stays on host.
+        # TPU: gather indices ride the device as int32 (s64 unsupported).
         relay_indices = batch.req_pool_indices.to(
             future_map.output_tokens_buf.device, non_blocking=True
         )
+        if _is_tpu and relay_indices.dtype != torch.int32:
+            relay_indices = relay_indices.to(torch.int32)
         batch.input_ids = future_map.output_tokens_buf[relay_indices]
         if _DEBUG_ASSERT:
             _assert_nonneg_and_invalidate(
@@ -319,20 +326,29 @@ class FutureMap:
         # PR #78; see `_store`.
         self._use_dynamic_index = _device_use_dynamic_index(device)
 
+        # Token ids must stay int32 under TPU: proton-cc rejects device-side
+        # s32->s64 converts and S64 values ("Unsupported type: S64", exit
+        # 245/255). The same applies to new_seq_lens_buf under TPU overlap:
+        # publish() _stores host seq_lens+1 (int32 batch.seq_lens) into this
+        # buffer, and an int64 buffer forces a device-side s32->s64 convert
+        # plus an S64 index_put_ — both rejected by proton-cc (run7 seq
+        # 292/293/294). int32 lengths are lossless here (seq_lens << 2^31).
+        _tok_dtype = torch.int32 if _is_tpu else torch.int64
+        _len_dtype = torch.int32 if _is_tpu else torch.int64
         if _DEBUG_ASSERT:
             # Poisoned init: every row must be written before its first gather.
             self.output_tokens_buf = torch.full(
-                (self.req_pool_size,), -1, dtype=torch.int64, device=self.device
+                (self.req_pool_size,), -1, dtype=_tok_dtype, device=self.device
             )
             self.new_seq_lens_buf = torch.full(
-                (self.req_pool_size,), -1, dtype=torch.int64, device=self.device
+                (self.req_pool_size,), -1, dtype=_len_dtype, device=self.device
             )
         else:
             self.output_tokens_buf = torch.empty(
-                (self.req_pool_size,), dtype=torch.int64, device=self.device
+                (self.req_pool_size,), dtype=_tok_dtype, device=self.device
             )
             self.new_seq_lens_buf = torch.empty(
-                (self.req_pool_size,), dtype=torch.int64, device=self.device
+                (self.req_pool_size,), dtype=_len_dtype, device=self.device
             )
         # Pinned host copy of new_seq_lens_buf + private stream for fwd-prepare
         # D2H pulls (gated only on publish, off the schedule stream). CUDA-only:
@@ -530,13 +546,23 @@ class FutureMap:
         Ported from fork PR #78; elsewhere keep the cheaper setitem.
         """
         # Cast to the buffer dtype before storing (main #134: the sampler now
-        # returns int64 token ids that must land in the buffer's dtype).
+        # returns int64 token ids that must land in the buffer's dtype; under
+        # TPU both sides are already int32 so this stays a no-op).
         # Host-owned scheduler lengths may arrive on CPU; same-device values are no-ops.
         values = values.to(device=buf.device, dtype=buf.dtype, non_blocking=True)
         indices = indices.to(buf.device, non_blocking=True)
-        if self._use_dynamic_index:
+        # TPU: int64 index tensors crash the index kernels (s64 unsupported);
+        # index_copy_/gather indices ride the device as int32.
+        if _is_tpu and indices.device.type == "tpu" and indices.dtype != torch.int32:
+            indices = indices.to(torch.int32)
+        if self._use_dynamic_index and not _is_tpu:
             buf.index_copy_(0, indices, values)
         else:
+            # TPU: torch's index_copy_ validates a Long (int64) index
+            # frontend-side while proton-cc forbids s64 device operands — the
+            # two requirements collide head-on. Route through setitem
+            # (index_put_), which tolerates the int32 indices; accept the
+            # scatter bake/recompile risk, the observed crash wins.
             buf[indices] = values
 
     def stash_bonus_tokens(

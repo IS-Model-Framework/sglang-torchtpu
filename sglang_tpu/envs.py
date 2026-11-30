@@ -595,6 +595,18 @@ class TpuEnvs:
     SGLANG_TPU_EP_DEV_SKIP = EnvStr("")
     # EP in-kernel xprof regions: 1 per phase, 2 per expert chunk / arm too.
     SGLANG_TPU_EP_TRACE = EnvInt(0)
+    # Rewrite torch.cat of exactly two tensors along the last dim (rank >= 3)
+    # into the algebraically identical stack(dim=nd-1) + flatten. proton-cc
+    # exit-250 (malloc-corruption abort) hits exactly that cat shape; the
+    # stack form compiles clean (patches._patch_rewrite_lastdim_cat).
+    SGLANG_TPU_REWRITE_LASTDIM_CAT = EnvBool(False)
+    # Rewrite device-side advanced indexing reads x[t] (t an int tensor)
+    # into index_select/gather forms. The aten lowering of x[t] first casts
+    # an int32 index to i64 as a standalone tt_jit_to_copy, which proton-cc
+    # rejects (exit 255, "Unsupported convert: s32 to s64"); index_select
+    # and gather keep the index int32 end-to-end and compile clean
+    # (patches._patch_rewrite_getitem_adv_idx).
+    SGLANG_TPU_REWRITE_GETITEM_ADV_IDX = EnvBool(False)
 
     @classmethod
     def names(cls) -> list[str]:

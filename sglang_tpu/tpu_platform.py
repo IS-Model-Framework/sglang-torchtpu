@@ -1650,6 +1650,16 @@ class TpuSRTPlatform(SRTPlatform):
         if getattr(self, "_backend_initialized", False):
             return
 
+        # The Proton PJRT plugin allows one client per process, and
+        # torch_tpu._init_device below creates it. jax's xla_bridge lazily
+        # initializes its own 'tpu' backend (e.g. during pjit lowering via
+        # get_default_device), which would request a second PJRT client and
+        # die with FAILED_PRECONDITION. Pallas kernels are AOT-exported via
+        # jax but executed through the torch_tpu client, so jax only needs
+        # its CPU backend — the combination verified by TestExamples/5.py.
+        os.environ.setdefault("JAX_PLATFORMS", "cpu")
+        os.environ.setdefault("JAX_USE_SHARDY_PARTITIONER", "false")
+
         session = self._dp_replica_session
         context = session.initialize() if session is not None else nullcontext()
         with context:
@@ -1712,6 +1722,15 @@ class TpuSRTPlatform(SRTPlatform):
             add_tpu_kernel_inputs_to_compile_cache_key()
 
             import torch_tpu  # noqa: F401
+
+            # Autoload skips _init_device when get_tpu_device_count()==0
+            # (no PCI/VFIO device nodes, e.g. the Proton simulator), which
+            # leaves "tpu" unregistered as a torch device. Register it here
+            # so worker bootstrap can resolve torch.get_device_module("tpu").
+            from torch_tpu import _loader
+
+            if not _loader._LOADED:
+                _loader._init_device("tpu")
 
             apply_tpu_patches()
             # Resolve after worker setup, before Dynamo can trace either helper.
@@ -1812,6 +1831,12 @@ class TpuSRTPlatform(SRTPlatform):
             return 0
         # The worker rank is a label; PJRT exposes its bound chiplet at index 0.
         _, limit = torch.accelerator.get_memory_info(self.get_device(0))
+        if limit == 0:
+            # Simulator fallback: under PRT_BACKEND_KIND=sim the PJRT plugin
+            # does not implement the vmem-capacity device attribute, so
+            # get_memory_info returns (0, 0) even though the simulated device
+            # DRAM is sized by this env var (consumed by libprotonrt).
+            limit = int(os.environ.get("PRT_DEVICE_MEMORY_MB", "0")) * 1024 * 1024
         return int(limit)
 
     def get_current_memory_usage(self, device: Optional[torch.device] = None) -> float:

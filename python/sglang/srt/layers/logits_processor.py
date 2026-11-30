@@ -368,6 +368,9 @@ class LogitsMetadata:
     extend_return_top_logprob: bool = False
     extend_token_ids_logprob: bool = False
     extend_seq_lens: Optional[torch.Tensor] = None
+    # Start offset of each request's extend chunk inside the flattened token
+    # dimension. Only set for extend-like modes that build it on ForwardBatch.
+    extend_start_loc: Optional[torch.Tensor] = None
     extend_seq_lens_cpu: Optional[List[int]] = None
     extend_logprob_start_lens_cpu: Optional[List[int]] = None
     extend_logprob_pruned_lens_cpu: Optional[List[int]] = None
@@ -480,6 +483,7 @@ class LogitsMetadata:
             extend_return_top_logprob=extend_return_top_logprob,
             extend_token_ids_logprob=extend_token_ids_logprob,
             extend_seq_lens=forward_batch.extend_seq_lens,
+            extend_start_loc=getattr(forward_batch, "extend_start_loc", None),
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             extend_logprob_start_lens_cpu=forward_batch.extend_logprob_start_lens_cpu,
             extend_logprob_pruned_lens_cpu=extend_logprob_pruned_lens_cpu,
@@ -847,17 +851,20 @@ class LogitsProcessor(nn.Module):
         ):
             # Prefill without input logprobs.
             if _is_tpu:
-                # Set dtype to int32 rather than cumsum's default int64.
-                # 32-bit integers are TPU native while s64 requires
-                # emulation, and its buggy lowering can run into
-                # "Unsupported conversion from vmreg/vreg to U64". int32
-                # is plenty for per-batch token counts.
+                # Set dtype to int32 rather than int64: 32-bit integers are
+                # TPU native while s64 requires emulation, and its buggy
+                # lowering can run into "Unsupported conversion from
+                # vmreg/vreg to U64". int32 is plenty for per-batch token
+                # counts.
+                #
+                # Rewrite cumsum as elementwise adds: cumsum lowers to an
+                # associative_scan that the Proton VHLO pipeline cannot
+                # serialize (vhlo.composite_v2 "chlo.scan" is not in its
+                # v1.13.0 opset), while start_loc + len - 1 is the same
+                # last-row index and stays plain arithmetic.
                 last_index = (
-                    torch.cumsum(
-                        logits_metadata.extend_seq_lens,
-                        dim=0,
-                        dtype=torch.int32,
-                    )
+                    logits_metadata.extend_start_loc.to(torch.int32)
+                    + logits_metadata.extend_seq_lens.to(torch.int32)
                     - 1
                 )
             else:

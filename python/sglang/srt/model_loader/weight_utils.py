@@ -1692,6 +1692,26 @@ def initialize_dummy_weights(
             if name.endswith("weight_scale_inv"):
                 param.fill_(1.0)
                 continue
+            if param.data.device.type == "tpu":
+                # Device-side RNG lowers to philox u16/u64 bit ops that the
+                # Proton compiler does not support yet. Generate the values
+                # on CPU and copy them over instead.
+                generator = torch.Generator(device="cpu")
+                generator.manual_seed(seed)
+                if torch.finfo(param.dtype).bits < 16:
+                    # uniform_ doesn't support < 16-bit datatypes (FP8)
+                    tmp_param = torch.empty(
+                        param.data.shape, dtype=torch.float16, device="cpu"
+                    )
+                    tmp_param.uniform_(low, high, generator=generator)
+                    param.data.copy_(tmp_param.to(param.data.dtype))
+                else:
+                    tmp_param = torch.empty(
+                        param.data.shape, dtype=param.dtype, device="cpu"
+                    )
+                    tmp_param.uniform_(low, high, generator=generator)
+                    param.data.copy_(tmp_param)
+                continue
             generator = torch.Generator(device=param.data.device)
             generator.manual_seed(seed)
             # Tensor subclasses such as MXFP8 wrappers expose a low-bit raw

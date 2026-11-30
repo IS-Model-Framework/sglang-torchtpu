@@ -31,6 +31,7 @@ from sglang.srt.utils.common import (
     is_hip,
     is_musa,
     is_npu,
+    is_tpu,
     is_xpu,
 )
 
@@ -53,6 +54,7 @@ if is_musa() or is_xpu():
     )
 
 _is_hip = is_hip()
+_is_tpu = is_tpu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
 if _use_aiter:
     from aiter import greedy_sample as _aiter_greedy_sample
@@ -87,6 +89,37 @@ def _trace_e2e_sampler(stage: str, **fields) -> None:
         rank = "rank=unknown"
     details = " ".join(f"{key}={value}" for key, value in fields.items())
     print(f"SGLANG_TRACE_SAMPLER_E2E {rank} stage={stage} {details}", flush=True)
+
+
+# Device-resident int32 column ids [0, vocab), built on the host and uploaded
+# once per vocab size: a device-side arange lowers to an s64 iota that
+# proton-cc cannot compile (verified: even dtype=int32 still emits s64 iota).
+# Used by the TPU greedy path below.
+_tpu_argmax_cols_cache: Dict[int, torch.Tensor] = {}
+
+# proton-cc intermittently crashes (exit 245/250, nondeterministic bare
+# stack dump) compiling the large constant-upload kernel; an immediate
+# recompile of the same kernel succeeds (verified in mini_repro_13: case f
+# crashed, case g re-ran the identical compile and passed). Deterministic
+# rejects such as exit 255 (Unsupported convert) must not be masked.
+_TPU_FLAKY_COMPILE_CODES = ("exit code 245", "exit code 250")
+_TPU_COMPILE_ATTEMPTS = 5
+
+
+def _tpu_argmax_cols(vocab: int, device: torch.device) -> torch.Tensor:
+    cols = _tpu_argmax_cols_cache.get(vocab)
+    if cols is None or cols.device != device:
+        for attempt in range(_TPU_COMPILE_ATTEMPTS):
+            try:
+                cols = torch.arange(vocab, dtype=torch.int32).to(device)
+                break
+            except RuntimeError as exc:
+                if not any(c in str(exc) for c in _TPU_FLAKY_COMPILE_CODES):
+                    raise
+                if attempt == _TPU_COMPILE_ATTEMPTS - 1:
+                    raise
+        _tpu_argmax_cols_cache[vocab] = cols
+    return cols
 
 
 class _SamplingMaskCapture(NamedTuple):
@@ -190,6 +223,26 @@ class Sampler(nn.Module):
                     logits.shape[0], device=logits.device, dtype=torch.int32
                 )
                 _aiter_greedy_sample(batch_next_token_ids, logits)
+            elif _is_tpu:
+                # torch.argmax returns int64, which proton-cc cannot compile
+                # ("Unsupported type: S64"). Compute it with int32 arithmetic
+                # instead: equal-to-row-max positions keep their int32 column
+                # id, others get the vocab-size sentinel, and the row min is
+                # the first argmax index (ATen tie-break semantics). The
+                # column ids come prebuilt from the host because a device-side
+                # arange lowers to an s64 iota, which is likewise unsupported.
+                # The max/equal chain runs in fp32: the bf16 amax lowers to a
+                # proton-cc exit 245 regardless of shape, and bf16 mul+-mul
+                # chains compile but return silently wrong values. fp32 with
+                # bf16->fp32->cast-back is bit-exact vs the CPU reference
+                # (work/probe_rope_mul_245.py probe Q, incl. ATen tie-break).
+                lf = logits.float()
+                vocab = logits.shape[-1]
+                row_max = torch.amax(lf, dim=-1, keepdim=True)
+                is_max = lf == row_max
+                cols = _tpu_argmax_cols(vocab, logits.device)
+                cand = torch.where(is_max, cols, cols.new_full(cols.shape, vocab))
+                batch_next_token_ids = torch.amin(cand, dim=-1)
             else:
                 batch_next_token_ids = torch.argmax(logits, -1)
             _trace_e2e_sampler(
@@ -285,7 +338,12 @@ class Sampler(nn.Module):
                     )
                 del probs
 
-        batch_next_token_ids = batch_next_token_ids.to(torch.int64)
+        # Keep the ids int32 on TPU: the int64 upcast kernel (s32 -> s64
+        # convert) is another proton-cc "Unsupported type: S64" casualty.
+        # Downstream consumers compare and read token ids host-side, where
+        # the dtype does not matter.
+        if not _is_tpu:
+            batch_next_token_ids = batch_next_token_ids.to(torch.int64)
 
         if return_logprob:
             if SGLANG_RETURN_ORIGINAL_LOGPROB:
